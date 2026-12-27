@@ -65,6 +65,10 @@ digest_in() { # <registry> [curl options...]
 staging_ca() {
   : "${STAGING_CA:?}"
   [ -f "$STAGING_CA" ] || fail "no staging root at $STAGING_CA"
+  # Made absolute: the publish runs from each package's own directory, and Node reads
+  # NODE_EXTRA_CA_CERTS relative to the directory it starts in. A path it can't find is only
+  # a warning to Node, and then nothing verifies staging's certificate.
+  STAGING_CA="$(cd "$(dirname "$STAGING_CA")" && pwd)/$(basename "$STAGING_CA")"
 }
 
 found=0

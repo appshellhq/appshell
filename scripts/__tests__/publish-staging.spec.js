@@ -73,8 +73,9 @@ printf '%s' "$status"`,
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-const run = (command, env = {}) => {
-  const result = spawnSync('bash', [SCRIPT, command, packages], {
+const run = (command, env = {}, options = {}) => {
+  const result = spawnSync('bash', [SCRIPT, command, options.packages ?? packages], {
+    cwd: options.cwd,
     env: {
       PATH: `${bin}:${process.env.PATH}`,
       CALLS: calls,
@@ -169,6 +170,21 @@ test("publish: each example goes to staging's registry, whatever the environment
   assert.match(result.calls, /cwd=sample-mfe-ping/);
   assert.match(result.calls, /cwd=sample-mfe-pong/);
   assert.doesNotMatch(result.calls, /--force/, 'never forced');
+});
+
+// The workflow gives the root as a path relative to the repository, and the publish runs from
+// each example's directory, where Node would look for it and not find it.
+test('publish: a relative staging root reaches the cli as an absolute path', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.0.3');
+  const result = run(
+    'publish',
+    { STAGING_CA: 'staging-root.pem' },
+    { cwd: root, packages: 'apps' },
+  );
+  assert.equal(result.status, 0, result.output);
+  const [, given] = result.calls.match(/ ca=(\S+)/);
+  assert.match(given, /^\/.*\/staging-root\.pem$/, 'absolute');
+  assert.equal(readFileSync(given, 'utf8'), 'a certificate', 'and the file it names is the root');
 });
 
 test('publish: a token in the environment is refused', () => {
