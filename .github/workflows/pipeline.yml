@@ -32,9 +32,9 @@ concurrency:
 # example pushes the versions it built against (contents: write), publish_npm_packages pushes
 # the release and signs provenance (contents: write, id-token: write), publish_examples
 # publishes as this workflow (id-token: write), and the image jobs push packages. Granted
-# here instead, every job could mint an OIDC token for any audience, a pull request's from
-# this repository included, and build and example_images_matrix, which only check out and
-# run code, held a token that could push.
+# here instead, every job could mint an OIDC token for any audience, including a job that
+# builds a pull request from this repository. And build and example_images_matrix, which
+# only check out and run code, held a token that could push.
 permissions:
   contents: read
 
