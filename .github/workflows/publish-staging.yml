@@ -45,7 +45,7 @@ env:
   #
   # EMPTY UNTIL THE TAILNET UNIT IS APPLIED. While it is empty the staging publish is skipped,
   # with a warning on the run, and nothing else in a release changes. Set it in a pull request.
-  TAILNET_CLIENT_ID: ''
+  TAILNET_CLIENT_ID: Ts9KJacVEX11CNTRL-kbu7WFik6K11CNTRL
   # Staging's address on the LAN, which the tailnet routes (staging plan D3).
   STAGING_ADDRESS: 192.168.68.88
   STAGING_HOST: registry.staging.appshell.org
