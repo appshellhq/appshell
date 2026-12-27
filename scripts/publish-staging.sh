@@ -95,7 +95,10 @@ for dir in "$packages"/*/; do
       : "${APPSHELL_CLI:?}"
       # A token here would be sent in place of the workflow's own identity.
       [ -z "${APPSHELL_TOKEN:-}" ] || fail "APPSHELL_TOKEN is set; staging is published to with trusted publishing only"
+      # So would a stored sign-in: the cli presents one before it mints the job's token. It is
+      # pointed at a file that isn't there, so the workflow's identity is all it has.
       (cd "$dir" && APPSHELL_REGISTRY=$STAGING_REGISTRY NODE_EXTRA_CA_CERTS=$STAGING_CA \
+        APPSHELL_CREDENTIALS="$scratch/no-stored-credential" \
         npx --yes "$APPSHELL_CLI" publish --template dist/appshell.template.json)
       ;;
     verify)

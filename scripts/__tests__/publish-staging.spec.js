@@ -67,7 +67,9 @@ printf '%s' "$status"`,
   // npx: the cli, saying where it was run and for which registry.
   fake(
     'npx',
-    'echo "publish-env cwd=$(basename "$PWD") registry=${APPSHELL_REGISTRY-unset} ca=${NODE_EXTRA_CA_CERTS-unset}" >> "$CALLS"\nexit "${PUBLISH_EXIT-0}"',
+    'echo "publish-env cwd=$(basename "$PWD") registry=${APPSHELL_REGISTRY-unset} ca=${NODE_EXTRA_CA_CERTS-unset}" >> "$CALLS"\n' +
+      'echo "publish-credentials $(test -e "${APPSHELL_CREDENTIALS-/}" && echo present || echo absent)" >> "$CALLS"\n' +
+      'exit "${PUBLISH_EXIT-0}"',
   );
 });
 
@@ -185,6 +187,17 @@ test('publish: a relative staging root reaches the cli as an absolute path', () 
   const [, given] = result.calls.match(/ ca=(\S+)/);
   assert.match(given, /^\/.*\/staging-root\.pem$/, 'absolute');
   assert.equal(readFileSync(given, 'utf8'), 'a certificate', 'and the file it names is the root');
+});
+
+// Copilot on #111: the cli presents a stored sign-in before the job's token.
+test('publish: a stored sign-in is never presented', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.0.3');
+  const stored = join(root, 'credentials');
+  writeFileSync(stored, 'a stored sign-in');
+  const result = run('publish', { APPSHELL_CREDENTIALS: stored });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.calls, /publish-credentials absent/, 'the cli is pointed at no credential');
+  assert.doesNotMatch(result.calls, /publish-credentials present/);
 });
 
 test('publish: a token in the environment is refused', () => {
