@@ -42,7 +42,7 @@
     "schema-utils": "4.0.0",
     "typescript": "^5.7.3",
     "yaml": "^2.8.0",
-    "yargs": "17.7.1"
+    "yargs": "17.7.3"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",
