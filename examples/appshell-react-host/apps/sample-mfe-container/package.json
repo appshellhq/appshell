@@ -1,6 +1,6 @@
 {
   "name": "@appshell/sample-mfe-container",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "main": "dist/main.js",
   "scripts": {
