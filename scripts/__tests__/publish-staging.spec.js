@@ -3,9 +3,11 @@
  * production's, and .github/workflows/publish-staging.yml is the one workflow that runs it
  * (navaris/argocd-deployment-repo#338). Against fake curl and npx: only a final release passes,
  * staging gets nothing production doesn't hold, the publish goes to staging's registry whatever
- * the environment says, and staging's copy must be production's by digest. And of the workflow
- * files themselves: the staging workflow has no trigger of its own, joins the tailnet with a
- * pinned action and client, and runs only after production's publish has succeeded, on main.
+ * the environment says, and staging's copy must be production's by digest. A release candidate
+ * is the other kind: X.Y.Z-rc.N, which production's registry must not hold, before or after.
+ * And of the workflow files themselves: the staging workflow has no trigger of its own, joins
+ * the tailnet with a pinned action and client, and runs only after production's publish has
+ * succeeded, on main. What it uploads, and with which key, is staging-bucket.spec.js.
  */
 const assert = require('assert/strict');
 const { spawnSync } = require('child_process');
@@ -115,12 +117,52 @@ for (const version of [
 }
 
 test('with nothing to publish, every command fails', () => {
-  for (const command of ['finals', 'preflight', 'publish', 'verify']) {
+  for (const command of [
+    'finals',
+    'candidates',
+    'preflight',
+    'unreleased',
+    'publish',
+    'verify',
+    'verify-candidate',
+  ]) {
     const result = run(command);
     assert.notEqual(result.status, 0, command);
     assert.match(result.output, /no package in/);
   }
 });
+
+test('candidates: X.Y.Z-rc.N passes', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  example('sample-mfe-pong', '@appshell/sample-mfe-pong', '1.1.0-rc.12');
+  const result = run('candidates');
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /appshell\/sample-mfe-ping@1\.1\.0-rc\.1: a release candidate/);
+});
+
+// A final among candidates would reach staging without production's digest to be held to; the
+// other shapes are prereleases nobody cuts here, and ones argocd's pin rule wouldn't recognise.
+for (const version of [
+  '1.1.0',
+  '1.1.0-rc.0',
+  '1.1.0-rc.01',
+  '1.1.0-rc1',
+  '1.1.0-rc',
+  '1.1.0-RC.1',
+  '1.1.0-rc.1.2',
+  '1.1.0-rc.1+build',
+  '1.0.0-alpha.137',
+  '1.1.0-beta.1',
+  'v1.1.0-rc.1',
+]) {
+  test(`candidates: ${version} is refused`, () => {
+    example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+    example('sample-mfe-pong', '@appshell/sample-mfe-pong', version);
+    const result = run('candidates');
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /::error::appshell\/sample-mfe-pong@.* isn't a release candidate/);
+  });
+}
 
 test('preflight: production holds each version, read anonymously', () => {
   example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.0.3');
@@ -153,6 +195,44 @@ test('preflight: an answer that is neither there nor not there stops it', () => 
   const result = run('preflight', { PRODUCTION_STATUS: '503' });
   assert.notEqual(result.status, 0);
   assert.match(result.output, /answered 503 for appshell\/sample-mfe-ping@1\.0\.3/);
+});
+
+test("unreleased: production's registry holds no candidate, read anonymously", () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  const result = run('unreleased', { PRODUCTION_STATUS: '404' });
+  assert.equal(result.status, 0, result.output);
+  assert.match(
+    result.output,
+    /appshell\/sample-mfe-ping@1\.1\.0-rc\.1: not in production's registry/,
+  );
+  assert.match(
+    result.calls,
+    /curl .*https:\/\/registry\.appshell\.org\/v1\/packages\/appshell\/sample-mfe-ping\?version=1\.1\.0-rc\.1/,
+  );
+  assert.doesNotMatch(
+    result.calls,
+    /Authorization|--cacert|-H |-d |-X /,
+    'no credential, header, body or method',
+  );
+  assert.doesNotMatch(result.calls, /staging/, 'and staging is not asked');
+});
+
+test('unreleased: a candidate production holds stops it', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  const result = run('unreleased');
+  assert.notEqual(result.status, 0);
+  assert.match(
+    result.output,
+    /production's registry holds appshell\/sample-mfe-ping@1\.1\.0-rc\.1 \(abc123\)/,
+  );
+});
+
+// "Doesn't hold it" is a 404 and nothing else: an answer that didn't arrive proves nothing.
+test('unreleased: an answer that is neither there nor not there stops it', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  const result = run('unreleased', { PRODUCTION_STATUS: '503' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /answered 503 for appshell\/sample-mfe-ping@1\.1\.0-rc\.1/);
 });
 
 test("publish: each example goes to staging's registry, whatever the environment says", () => {
@@ -252,6 +332,60 @@ test('verify: a version staging does not hold fails', () => {
   assert.match(result.output, /staging's registry doesn't hold appshell\/sample-mfe-ping@1\.0\.3/);
 });
 
+test("verify-candidate: staging holds it, under the staging root, and production doesn't", () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  const result = run('verify-candidate', { PRODUCTION_STATUS: '404', STAGING_DIGEST: 'def456' });
+  assert.equal(result.status, 0, result.output);
+  assert.match(
+    result.output,
+    /appshell\/sample-mfe-ping@1\.1\.0-rc\.1: in staging's registry \(def456\), and not in production's/,
+  );
+  const staging = result.calls.split('\n').filter((line) => line.includes(STAGING));
+  assert.equal(staging.length, 1);
+  assert.match(staging[0], new RegExp(`--cacert ${ca} `));
+});
+
+test('verify-candidate: a candidate that reached production fails', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  const result = run('verify-candidate');
+  assert.notEqual(result.status, 0);
+  assert.match(
+    result.output,
+    /production's registry holds appshell\/sample-mfe-ping@1\.1\.0-rc\.1 \(abc123\), and a candidate must never reach it/,
+  );
+});
+
+test('verify-candidate: a candidate staging does not hold fails', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  const result = run('verify-candidate', { PRODUCTION_STATUS: '404', STAGING_STATUS: '404' });
+  assert.notEqual(result.status, 0);
+  assert.match(
+    result.output,
+    /staging's registry doesn't hold appshell\/sample-mfe-ping@1\.1\.0-rc\.1/,
+  );
+});
+
+// A 200 whose record has no digest is not "production hasn't it": taken as that, a candidate
+// production does hold would pass `unreleased` (Copilot on appshellhq/appshell-mfe#118).
+test('a record with no digest is an answer about nothing, whichever command asks', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  for (const command of ['unreleased', 'preflight', 'verify-candidate', 'verify']) {
+    const result = run(command, { PRODUCTION_DIGEST: '' });
+    assert.notEqual(result.status, 0, command);
+    assert.match(
+      result.output,
+      /::error::https:\/\/registry\.appshell\.org answered 200 for appshell\/sample-mfe-ping@1\.1\.0-rc\.1 with no digest/,
+      command,
+    );
+  }
+  const staging = run('verify', { STAGING_DIGEST: '' });
+  assert.notEqual(staging.status, 0);
+  assert.match(
+    staging.output,
+    /registry\.staging\.appshell\.org answered 200 for appshell\/sample-mfe-ping@1\.1\.0-rc\.1 with no digest/,
+  );
+});
+
 test('an unknown command is refused', () => {
   example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.0.3');
   assert.notEqual(run('upload').status, 0);
@@ -286,11 +420,14 @@ test('publish-staging.yml has no trigger of its own', () => {
   assert.doesNotMatch(text, /pull_request|workflow_dispatch|^\s+push:|schedule:/m);
 });
 
-test('publish-staging.yml publishes in the staging environment, with no secret', () => {
+test('publish-staging.yml publishes in the staging environment, granted nothing by default', () => {
   const text = code(workflow('publish-staging.yml'));
   assert.match(text, /\n {4}environment: staging\n/);
-  assert.doesNotMatch(text, /secrets\./, 'it reads no secret');
-  assert.doesNotMatch(text, /AWS_|SPACES_/, 'and holds no bucket key');
+  assert.equal(
+    [...text.matchAll(/environment:/g)].length,
+    1,
+    'one job enters an environment, and it is staging',
+  );
   assert.match(text, /^permissions: \{\}$/m, 'nothing is granted by default');
   assert.doesNotMatch(text, /continue-on-error/, 'a failure is a red run');
   assert.match(text, /\n {4}timeout-minutes: 10\n/);
@@ -339,7 +476,8 @@ test('pipeline.yml publishes to staging only after production, on main, through 
   );
   assert.match(job, /\n {4}uses: \.\/\.github\/workflows\/publish-staging\.yml\n/);
   assert.match(job, /\n {6}version: \$\{\{ needs\.publish_npm_packages\.outputs\.version \}\}\n/);
-  assert.doesNotMatch(job, /continue-on-error|secrets/);
+  assert.match(job, /\n {6}kind: final\n/, 'as finals');
+  assert.doesNotMatch(job, /continue-on-error/);
   assert.equal(
     [...text.matchAll(/environment: staging/g)].length,
     0,

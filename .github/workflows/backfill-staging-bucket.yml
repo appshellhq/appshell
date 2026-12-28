@@ -1,0 +1,125 @@
+name: Backfill staging's bucket
+
+# Copies versions production's bucket already holds into staging's, appshell-staging, exactly as
+# production serves them (navaris/argocd-deployment-repo#338). Staging's registry reads its own
+# bucket, and a release puts each final in both from one artifact; this is for what a release
+# can't supply any more:
+#
+#   - the versions staging pinned before its bucket existed;
+#   - a final whose staging upload never ran, once its run's artifact has expired (7 days).
+#
+# It copies only what production's public bucket holds, never a build: scripts/
+# backfill-staging-bucket.cjs reads both buckets anonymously, copies what staging lacks with
+# remoteEntry.js last, and then holds staging's listing to production's by key, size and ETag,
+# and each Content-Type to production's. A second run skips a version that verifies, completes
+# a partial one, and fails on a mismatch without overwriting anything. It looks at staging's
+# listing again before each upload, so a key another run has just written stops it; even so,
+# don't copy a version while a release of that version is running.
+#
+# Run by hand, from main, and a dry run unless told otherwise:
+#
+#   gh workflow run backfill-staging-bucket.yml -R appshellhq/appshell --ref main \
+#     -f pins="$(python3 scripts/package-pins.py list . staging)" \
+#     -f argocd-commit="$(git rev-parse HEAD)"                 # in navaris/argocd-deployment-repo
+#
+# and again with `-f dry-run=false` once the dry run reads right. The list is pasted, because
+# nothing here can read that private repository; what proves the list was whole is that
+# repository's own `staging artifacts present` check, which asks appshell-staging for every
+# version staging pins. An entry that isn't one of this repository's examples is listed and
+# ignored: appshellhq/appshell-mfe's workflow of the same name copies the remotes.
+#
+# In the `staging` environment, which only main may deploy to (navaris/platform-terragrunt
+# github/appshellhq/appshell) and whose key writes to appshell-staging and nothing of
+# production's. Only the copy step is given the key: a dry run holds nothing.
+#
+# This repository is public, and so are its run logs: they show the versions asked for and what
+# each bucket holds, all of which anyone can already list.
+on:
+  workflow_dispatch:
+    inputs:
+      pins:
+        description: "The output of argocd-deployment-repo's `scripts/package-pins.py list . staging`, pasted; or versions, as scope/name@version"
+        required: true
+        type: string
+      argocd-commit:
+        description: The navaris/argocd-deployment-repo commit the list was read at (40 characters); required with a pasted list
+        required: false
+        type: string
+        default: ''
+      dry-run:
+        description: Say what a copy would do, and write nothing
+        required: false
+        type: boolean
+        default: true
+
+# One at a time: two copies of one version would each find it missing.
+concurrency:
+  group: backfill-staging-bucket
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # Holds nothing and enters no environment: another ref is refused here, with a message, before
+  # a job names the `staging` environment. The environment refuses it as well.
+  main-only:
+    name: Run from main
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Refuse any ref but main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::staging's bucket is written from main only, not $GITHUB_REF"
+            exit 1
+          fi
+
+  backfill:
+    name: ${{ inputs.dry-run && 'Dry run' || 'Copy' }}
+    needs: main-only
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # Read by the script from its environment, and never written into a command: the list is
+      # typed by hand, and nothing in it is run.
+      PINS: ${{ inputs.pins }}
+      ARGOCD_COMMIT: ${{ inputs.argocd-commit }}
+    steps:
+      # The script, and what names this repository's own packages: nothing is built or installed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            examples/appshell-react-host/apps/*/package.json
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+
+      # Always, and with no key: both buckets are read anonymously. A version production lacks,
+      # or one staging holds differently, fails here, before the copy step could start.
+      - name: Say what a copy would do
+        run: node scripts/backfill-staging-bucket.cjs plan
+
+      # The bucket is a constant in the script; the environment's variables must agree with it.
+      - name: Copy what staging lacks, and check it against production's
+        if: ${{ !inputs.dry-run }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SPACES_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.SPACES_REGION }}
+          CONFIGURED_BUCKET: ${{ vars.SPACES_BUCKET }}
+          S3_ENDPOINT: ${{ vars.SPACES_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIGURED_BUCKET" != "appshell-staging" ]; then
+            echo "::error::the staging environment's SPACES_BUCKET is '$CONFIGURED_BUCKET', not appshell-staging, so nothing was copied"
+            exit 1
+          fi
+          node scripts/backfill-staging-bucket.cjs copy
