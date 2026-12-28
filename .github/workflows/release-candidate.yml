@@ -1,0 +1,250 @@
+name: Release candidate
+
+# Cuts a release candidate of the examples, for staging and nowhere else
+# (navaris/argocd-deployment-repo#338). A candidate is X.Y.Z-rc.N: the three examples, built
+# from main's head against main's own packages and versioned as the candidate, uploaded to
+# staging's bucket and published to staging's registry, so staging can pin and run them before
+# a release. Production never sees one: this workflow has no production job and holds no
+# production key, production's registry trusts pipeline.yml alone, and pipeline.yml refuses
+# anything but X.Y.Z.
+#
+# Run by hand, from main:
+#
+#   gh workflow run release-candidate.yml -R appshellhq/appshell --ref main -f candidate=1.1.0-rc.1
+#
+# Nothing is published to npm, and no tag, commit or GitHub release is made: lerna never hears
+# of a candidate. So the examples can't install the candidate's packages from npm, as a release
+# installs its own. They are built against this commit's packages, packed as npm would publish
+# them, which is how the pull-request check (examples_e2e in pipeline.yml) builds them. The
+# final, X.Y.Z, is another version, released by pipeline.yml and built again, so its bytes are
+# never the candidate's.
+#
+# Three jobs, each holding only what it needs:
+#
+#   plan             no environment, no credential: that X.Y.Z is ahead of the last release, and
+#                    that the number hasn't been used.
+#   build            no environment, no credential: builds and packs the packages, builds and
+#                    tests the examples against them at the candidate's version, and hands the
+#                    bytes on as pipeline.yml's example job does.
+#   publish-staging  publish-staging.yml with `kind: candidate`, in the staging environment: it
+#                    checks every version is a candidate that production's registry doesn't
+#                    hold, then uploads and publishes to staging, with the last release's cli
+#                    (a candidate's own is not on npm).
+#
+# A candidate's bytes are written once. If a run fails after its upload, re-run the failed job
+# within 7 days; otherwise cut the next number.
+#
+# This repository is public, and so are its run logs and a candidate's bundles, as every
+# final's are.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: The candidate to cut for the three examples, such as 1.1.0-rc.1
+        required: true
+        type: string
+
+# One at a time, never cancelled midway.
+concurrency:
+  group: release-candidate
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # Staging's bucket, as anyone reads it. Only read here, to see whether a number is taken.
+  STAGING_BUCKET_URL: https://appshell-staging.nyc3.digitaloceanspaces.com
+
+jobs:
+  plan:
+    name: Check ${{ inputs.candidate }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      released: ${{ steps.plan.outputs.released }}
+    steps:
+      # Checked before anything is checked out or run. The environment and the tailnet refuse
+      # another ref as well; this says so first.
+      - name: Check the ref and the candidate's version
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::a candidate is cut from main only, not $GITHUB_REF"
+            exit 1
+          fi
+          if ! [[ "$CANDIDATE" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$ ]]; then
+            echo "::error::that isn't a candidate's version, which looks like 1.1.0-rc.1"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            lerna.json
+            examples/appshell-react-host/apps/*/package.json
+          sparse-checkout-cone-mode: false
+
+      # X.Y.Z must be ahead of lerna.json's version, which is the last release: a candidate is
+      # for a version that isn't out yet. That release's cli is what publishes the candidate.
+      - name: Resolve the last release and the examples
+        id: plan
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const candidate = process.env.CANDIDATE;
+            const next = candidate.split("-")[0];
+            const released = require("./lerna.json").version;
+            if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(released)) {
+              console.log(`::error::lerna.json is at ${released}, which is not a release whose cli could publish a candidate`);
+              process.exit(1);
+            }
+            const numbers = (v) => v.split(".").map(Number);
+            const [ahead] = numbers(next).map((n, i) => n - numbers(released)[i]).filter((d) => d !== 0);
+            if (!(ahead > 0)) {
+              console.log(`::error::the last release is ${released}, so ${next} is not ahead of it:`
+                + " a candidate is for a version that is not out yet");
+              process.exit(1);
+            }
+            const apps = "examples/appshell-react-host/apps";
+            const names = fs.readdirSync(apps)
+              .filter((dir) => fs.existsSync(`${apps}/${dir}/package.json`))
+              .map((dir) => require(`./${apps}/${dir}/package.json`).name);
+            if (!names.length || !names.every((name) => /^@[a-z0-9-]+\/[a-z0-9-]+$/.test(name))) {
+              console.log("::error::the examples could not be read from their package.json files");
+              process.exit(1);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,
+              `version=${candidate}\nreleased=${released}\nnames=${names.join(" ")}\n`);
+            console.log(`${names.join(", ")} at ${candidate}, from ${process.env.GITHUB_SHA}; the last release is ${released}`);
+          '
+
+      # A version is written once to the bucket and never replaced, so a number whose bytes are
+      # there can't be built again: the registry would describe this build and the bucket would
+      # serve the earlier one. Asked anonymously; a failed run's own job is re-run instead.
+      - name: The candidate's number hasn't been used
+        env:
+          NAMES: ${{ steps.plan.outputs.names }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          for name in $NAMES; do
+            scope=${name#@}; scope=${scope%%/*}
+            url="$STAGING_BUCKET_URL/$scope/${name#*/}/$VERSION/remoteEntry.js"
+            status=$(curl -sS -I -o /dev/null -w '%{http_code}' --proto '=https' --max-time 20 --retry 3 "$url")
+            case "$status" in
+              404) echo "$name@$VERSION: not in appshell-staging yet" ;;
+              200)
+                echo "::error::appshell-staging already holds $name@$VERSION, and a version's bytes are written once: cut the next candidate"
+                exit 1
+                ;;
+              *)
+                echo "::error::reading $url answered $status"
+                exit 1
+                ;;
+            esac
+          done
+
+  build:
+    name: Build ${{ inputs.candidate }}
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # main's head, the commit this run was started at.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            examples/appshell-react-host/package-lock.json
+
+      - name: Build this commit's packages
+        run: |
+          npm ci
+          npm run build
+
+      # The tarballs npm would publish, so the examples consume exactly what a release would
+      # ship: its `files`, its entry points, its dependencies. Nothing is published.
+      - name: Pack them as npm would publish them
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/packs"
+          npx lerna exec --no-private --concurrency 1 -- npm pack --pack-destination "$RUNNER_TEMP/packs"
+          ls "$RUNNER_TEMP/packs"
+
+      # The lockfile's versions first, then this commit's packages over them, unsaved.
+      - name: Install the examples against them
+        working-directory: examples/appshell-react-host
+        run: |
+          set -euo pipefail
+          npm ci
+          npm install --no-save "$RUNNER_TEMP"/packs/*.tgz
+          cp sample.env .env
+
+      # After the installs, which hold each package.json to the lock file, and before the build,
+      # which reads each example's name and version from its package.json. Lockstep, as a
+      # release versions them, and only in this job's checkout: nothing is committed.
+      - name: Version the examples as the candidate
+        working-directory: examples/appshell-react-host
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const dir of fs.readdirSync("apps")) {
+              const file = `apps/${dir}/package.json`;
+              if (!fs.existsSync(file)) continue;
+              const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+              manifest.version = process.env.VERSION;
+              fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
+              console.log(`${manifest.name}@${manifest.version}`);
+            }
+          '
+
+      - name: Build and test the examples
+        working-directory: examples/appshell-react-host
+        run: |
+          set -euo pipefail
+          npm run build
+          npm test
+
+      # The shape pipeline.yml's example job hands on, which is what publish-staging.yml reads.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: examples
+          path: |
+            examples/appshell-react-host/apps/*/dist
+            examples/appshell-react-host/apps/*/package.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # To staging only, through the one workflow staging trusts. The two secrets are named, not
+  # inherited, as pipeline.yml names them: the called job, in the staging environment, receives
+  # staging's key, and nothing here could pass production's.
+  publish-staging:
+    name: Staging
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-staging.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      kind: candidate
+      cli-version: ${{ needs.plan.outputs.released }}
+    secrets:
+      SPACES_ACCESS_KEY_ID: ${{ secrets.SPACES_ACCESS_KEY_ID }}
+      SPACES_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
