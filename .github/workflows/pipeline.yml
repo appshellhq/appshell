@@ -389,17 +389,21 @@ jobs:
   # Publishes the examples the way a third party publishes its own packages: from CI, with
   # the workflow's own identity, never a stored token (appshellhq/appshell#16).
   #
-  # Under the production environment, which only main and feat/registry-composition may
-  # deploy from (platform-terragrunt github/appshellhq/appshell). The appshell scope's trusted
-  # publisher names that environment, so a run on any other branch couldn't mint a token the
-  # registry accepts; the `if` keeps those runs from trying. The environment also carries the
-  # bucket's key and whereabouts, which Terraform writes there (spaces-keys/navaris/appshell-prod).
+  # Under the production environment, which only main may deploy from (platform-terragrunt
+  # github/appshellhq/appshell). The appshell scope's trusted publisher names that environment,
+  # so a run on any other branch couldn't mint a token the registry accepts; the `if` keeps
+  # those runs from trying. The environment also carries the bucket's key and whereabouts,
+  # which Terraform writes there (spaces-keys/navaris/appshell-prod).
+  #
+  # Main only, and final releases only. feat/registry-composition published here too until
+  # 1.0.0 graduated on main; a feat/** or fix/** run versions as a prerelease, and
+  # production's registry takes none (navaris/argocd-deployment-repo#338).
   publish_examples:
     name: Publish the examples
     needs: [publish_npm_packages, example]
     # The branch alone, as the npm release decides it, so a manual run that releases also
     # publishes the examples. A pull request's ref (refs/pull/N/merge) never matches.
-    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/registry-composition' }}
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     environment: production
     permissions:
@@ -425,6 +429,11 @@ jobs:
         with:
           node-version: 24.x
 
+      # Checked on what will be published, the artifact's own package.json, before a byte is
+      # uploaded: X.Y.Z and nothing after it.
+      - name: Refuse anything but a final release
+        run: scripts/publish-staging.sh finals apps
+
       # The bucket's whereabouts: Terraform writes them to the environment. Spaces serves a
       # bucket at <bucket>.<endpoint host>, which is how the registry reads it.
       - name: Upload each version's bytes, once
@@ -449,6 +458,25 @@ jobs:
           for dir in apps/*/; do
             (cd "$dir" && npx --yes "@appshell/cli@$VERSION" publish --template dist/appshell.template.json)
           done
+
+  # The same versions to staging's registry, once production has them
+  # (navaris/argocd-deployment-repo#338). After publish_examples, not beside it, and only if it
+  # succeeded: production is finished before this starts, so nothing here can hold it up or
+  # fail it, and staging never holds a final production doesn't. Not continue-on-error: a
+  # release that is in production and not in staging is a red run.
+  #
+  # Through publish-staging.yml, the one workflow staging's registry and the tailnet trust,
+  # in the staging environment, which holds no secret. It has no bucket key.
+  publish_examples_staging:
+    name: Publish the examples to staging
+    needs: [publish_npm_packages, publish_examples]
+    if: ${{ !cancelled() && needs.publish_examples.result == 'success' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/publish-staging.yml
+    with:
+      version: ${{ needs.publish_npm_packages.outputs.version }}
 
   # An end-to-end publish on every pull request, with nothing from production (#16): the
   # registry image production runs, MongoDB, and S3Mock standing in for the bucket, all inside

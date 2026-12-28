@@ -1,0 +1,221 @@
+name: Publish to staging
+
+# Publishes the examples a release has just published to production to staging's registry as
+# well, so staging runs the same versions from the same artifact
+# (navaris/argocd-deployment-repo#338).
+#
+# Reusable, and only that: it has no trigger of its own, and pipeline.yml calls it after its
+# production job (publish_examples) has succeeded, on main alone. Every publish to staging goes through this one
+# file, which is what staging trusts:
+#
+#   - staging's registry: the appshell scope's trusted-publisher record names this repository
+#     (by id), this workflow file and the `staging` environment
+#     (navaris/argocd-deployment-repo scripts/staging-registry.sh);
+#   - the tailnet: the federated identity that lets the runner join names this repository, the
+#     `staging` environment, main, this workflow file and a GitHub-hosted runner
+#     (navaris/platform-terragrunt tailscale/navaris/tailnet).
+#
+# Staging is on a LAN, so the runner joins the tailnet for this one job, with the job's own
+# OIDC token: nothing is stored. It joins as an ephemeral tag:staging-publish node, which may
+# reach 192.168.68.88 on tcp:443 and nothing else, and it leaves when the job ends.
+#
+# It holds no bucket key and uploads nothing: staging's registry reads production's bucket, where
+# pipeline.yml's production job has already put each version's bytes.
+#
+# The `staging` environment is declared in Terraform (navaris/platform-terragrunt
+# github/appshellhq/appshell): only main may deploy to it, and it holds no secret.
+#
+# This repository is public, and so are its run logs: they show staging's host name and its
+# address on a private LAN. Neither is a secret, and neither is reachable from outside.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version the release published, which is also the cli's
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  # The tailnet identity this workflow joins as: the client ID of `staging-publish-appshell`,
+  # from the `federated_identities` output of navaris/platform-terragrunt tailscale/navaris/tailnet
+  # once it is applied. Not a secret: it names the identity, and Tailscale admits only a token
+  # with that identity's claims.
+  #
+  # EMPTY UNTIL THE TAILNET UNIT IS APPLIED. While it is empty the staging publish is skipped,
+  # with a warning on the run, and nothing else in a release changes. Set it in a pull request.
+  TAILNET_CLIENT_ID: Ts9KJacVEX11CNTRL-kbu7WFik6K11CNTRL
+  # Staging's address on the LAN, which the tailnet routes (staging plan D3).
+  STAGING_ADDRESS: 192.168.68.88
+  STAGING_HOST: registry.staging.appshell.org
+  # "Navaris Staging Browser CA", the root staging's hosts chain to: a public certificate that
+  # can sign only staging's names. The copy of record, and this fingerprint, are in
+  # navaris/argocd-deployment-repo (clusters/staging).
+  STAGING_CA: .github/staging/staging-browser-ca.pem
+  STAGING_CA_SHA256: 0B:D1:77:C4:7C:4A:95:D6:47:9B:17:BC:28:D4:52:21:42:F8:2E:68:67:9E:BA:14:E5:17:4C:7E:9F:EE:40:13
+  # The cli pipeline.yml publishes to production with: this release's own.
+  APPSHELL_CLI: '@appshell/cli@${{ inputs.version }}'
+
+jobs:
+  # Holds nothing and enters no environment. It decides whether the publish job runs at all, so
+  # a release before the tailnet identity exists skips staging instead of failing, and so no job
+  # names the `staging` environment before Terraform has made it.
+  ready:
+    name: Staging publish is set up
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: Check the caller and the tailnet identity
+        id: check
+        run: |
+          set -euo pipefail
+          # The environment and the tailnet refuse another ref as well; this says so first.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::staging is published to from main only, not $GITHUB_REF"
+            exit 1
+          fi
+          if [ -z "$TAILNET_CLIENT_ID" ]; then
+            echo "::warning title=Staging publish skipped::TAILNET_CLIENT_ID in publish-staging.yml is empty, so nothing was published to staging's registry. Set it to the staging-publish-appshell identity's client ID once navaris/platform-terragrunt's tailnet unit is applied."
+            echo "### Staging publish skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`TAILNET_CLIENT_ID\` in \`publish-staging.yml\` is empty. Production's publish is unaffected." >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! [[ "$TAILNET_CLIENT_ID" =~ ^[A-Za-z0-9-]+$ ]]; then
+            echo "::error::TAILNET_CLIENT_ID isn't a Tailscale client ID"
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish to staging
+    needs: ready
+    if: needs.ready.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    environment: staging
+    # A tailnet that doesn't answer mustn't hold the next push's run, which queues behind this.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Two uses, each its own token: the tailnet join, and one per publish, which staging's
+      # registry verifies against the appshell scope's record for this workflow.
+      id-token: write
+    steps:
+      # The publish script and the staging root; the bytes come from the example job's artifact.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/staging
+          sparse-checkout-cone-mode: false
+
+      # The artifact production's job published from, in this same run.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: examples
+          path: apps
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.x
+
+      # Before the tailnet is joined: staging never gets a version production doesn't hold, and
+      # never a prerelease from a release.
+      - name: Each version is a final that production holds
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          # The cli is npx'd at this version, so it is checked as one before anything runs it.
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::'$VERSION' isn't a final release"
+            exit 1
+          fi
+          scripts/publish-staging.sh finals apps
+          scripts/publish-staging.sh preflight apps
+
+      - name: The staging root is the one pinned here
+        run: |
+          set -euo pipefail
+          test "$(grep -c 'BEGIN CERTIFICATE' "$STAGING_CA")" = 1
+          found=$(openssl x509 -in "$STAGING_CA" -noout -fingerprint -sha256 | cut -d= -f2)
+          if [ "$found" != "$STAGING_CA_SHA256" ]; then
+            echo "::error::$STAGING_CA is $found, not the staging root this workflow pins"
+            exit 1
+          fi
+
+      # What the tailnet's identity and staging's record are matched against, in the log, so a
+      # refusal can be read off the run. Minted for an audience nothing accepts, and only its
+      # claims are printed, never the token.
+      - name: Say what this job's token claims
+        run: |
+          set -euo pipefail
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=claims-only" | node -e '
+              let body = ""; process.stdin.on("data", (c) => { body += c; }).on("end", () => console.log(JSON.parse(body).value));')
+          echo "::add-mask::$token"
+          node -e '
+            const claims = JSON.parse(Buffer.from(process.argv[1].split(".")[1], "base64url").toString("utf8"));
+            for (const name of ["sub", "job_workflow_ref", "ref", "environment", "repository_id",
+              "repository_owner_id", "runner_environment", "event_name"]) {
+              console.log(`${name}: ${claims[name]}`);
+            }' "$token"
+
+      # Pinned by commit, with the client at an exact version and its tarball's checksum, and no
+      # cache that could supply another binary. The runner's resolver is left alone
+      # (--accept-dns=false); the action accepts the tailnet's routes itself, which is how
+      # staging's address is reached, through the subnet router on the LAN.
+      - name: Join the tailnet
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ env.TAILNET_CLIENT_ID }}
+          audience: api.tailscale.com/${{ env.TAILNET_CLIENT_ID }}
+          tags: tag:staging-publish
+          version: 1.104.4
+          sha256sum: 624ea093d47d62cf56f17b8332d74b8decda4a1faa610ebc60a1de334b2b3dc9
+          args: --accept-dns=false
+          use-cache: 'false'
+
+      # One name, at a fixed address, read before any resolver is asked.
+      - name: Pin staging's registry to its address
+        run: echo "$STAGING_ADDRESS $STAGING_HOST" | sudo tee -a /etc/hosts
+
+      # The route can take a moment to arrive after the join.
+      - name: Staging's registry answers, under the staging root
+        run: |
+          curl -fsS --proto '=https' --cacert "$STAGING_CA" --max-time 10 \
+            --retry 6 --retry-delay 5 --retry-all-errors -o /dev/null \
+            "https://$STAGING_HOST/health"
+
+      # Publishing is inert, since nothing is activated, and republishing a version staging
+      # already holds unchanged is a no-op, so a re-run is safe.
+      - name: Publish each version to staging
+        run: scripts/publish-staging.sh publish apps
+
+      # Judged by what the registries hold, not by the cli's exit code.
+      - name: Staging holds each version, as production's
+        run: scripts/publish-staging.sh verify apps
+
+      - name: Say what to do about a failure
+        if: failure()
+        run: |
+          {
+            echo "### Staging publish failed"
+            echo
+            echo "Production's publish succeeded and is unaffected. Staging's registry may lack:"
+            echo
+            for dir in apps/*/; do
+              [ -f "${dir}package.json" ] || continue
+              echo "- \`$(node -p "const p = require('./${dir}package.json'); p.name + '@' + p.version")\`"
+            done
+            echo
+            echo "**Retry:** within 7 days, re-run this job (\"Re-run failed jobs\"). After that, copy the"
+            echo "versions from production with navaris/argocd-deployment-repo's"
+            echo "\`scripts/staging-registry.sh --only versions\`, once a staging overlay pins them."
+            echo
+            echo "The subnet router for staging's address is the Mac mini: if it was off, that is why."
+          } >> "$GITHUB_STEP_SUMMARY"
