@@ -28,9 +28,10 @@ name: Publish to staging
 # The bytes go to appshell-staging, which staging's registry reads, with the key the `staging`
 # environment holds: readwrite on that one bucket and nothing in production
 # (navaris/platform-terragrunt spaces-keys/navaris/appshell-staging). A version's bytes are
-# written once and never replaced, as in production's bucket; the bucket's name is a constant
-# here, so no variable can point an upload at another. Nothing is compared with production's
-# bucket: a final's bytes are the very artifact production's job uploaded.
+# written once, as in production's bucket: a version whose remoteEntry.js is there is complete
+# and is never written again. The bucket's name and endpoint are constants here, so no variable
+# can point an upload at another. Nothing is compared with production's bucket: a final's bytes
+# are the very artifact production's job uploaded.
 #
 # The `staging` environment is declared in Terraform (navaris/platform-terragrunt
 # github/appshellhq/appshell): only main may deploy to it. A reusable workflow is given an
@@ -90,9 +91,12 @@ env:
   # names the last release's. Checked to be X.Y.Z before anything runs it.
   CLI_VERSION: ${{ inputs.cli-version || inputs.version }}
   APPSHELL_CLI: '@appshell/cli@${{ inputs.cli-version || inputs.version }}'
-  # Staging's bucket, by name. A constant, as the registries are in scripts/publish-staging.sh:
-  # the environment's SPACES_BUCKET variable must agree with it, and is never what is used.
+  # Staging's bucket, by name and by where it is. Constants, as the registries are in
+  # scripts/publish-staging.sh: the environment's SPACES_BUCKET and SPACES_ENDPOINT variables
+  # must agree with them, and are never what is used. So no variable can send an upload, or a
+  # request signed with the key, to another bucket or another host.
   STAGING_BUCKET: appshell-staging
+  STAGING_ENDPOINT: https://nyc3.digitaloceanspaces.com
   KIND: ${{ inputs.kind }}
   VERSION: ${{ inputs.version }}
 
@@ -204,9 +208,11 @@ jobs:
 
       # With production's own script, unchanged, and the `staging` environment's key. Before
       # the registry hears of a version, as in production, so a published version's bytes are
-      # always there. A version whose remoteEntry.js already answers is skipped, never
-      # overwritten: a re-run is safe, and so is a final the backfill copied from production
-      # first (backfill-staging-bucket.yml). The script holds every example to VERSION, the
+      # always there. A version whose remoteEntry.js already answers is complete and is skipped,
+      # never overwritten: a re-run is safe, and so is a final the backfill copied from
+      # production first (backfill-staging-bucket.yml). One without it was cut short, and is
+      # uploaded again in full from this artifact, remoteEntry.js last, exactly as production's
+      # job finishes one. The script holds every example to VERSION, the
       # workflow-level value above: lockstep, as in production's job.
       - name: Upload each version's bytes to appshell-staging, once
         env:
@@ -214,7 +220,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: ${{ vars.SPACES_REGION }}
           CONFIGURED_BUCKET: ${{ vars.SPACES_BUCKET }}
-          S3_ENDPOINT: ${{ vars.SPACES_ENDPOINT }}
+          CONFIGURED_ENDPOINT: ${{ vars.SPACES_ENDPOINT }}
         run: |
           set -euo pipefail
           if [ "$CONFIGURED_BUCKET" != "$STAGING_BUCKET" ]; then
@@ -227,14 +233,12 @@ jobs:
             echo "::error::this job has no key for $STAGING_BUCKET: the caller passes SPACES_ACCESS_KEY_ID and SPACES_SECRET_ACCESS_KEY by name, and the staging environment holds them"
             exit 1
           fi
-          case "$S3_ENDPOINT" in
-            https://?*) ;;
-            *)
-              echo "::error::the staging environment's SPACES_ENDPOINT isn't an https:// address"
-              exit 1
-              ;;
-          esac
-          BUCKET="$STAGING_BUCKET" READ_BASE="https://$STAGING_BUCKET.${S3_ENDPOINT#https://}" \
+          if [ "$CONFIGURED_ENDPOINT" != "$STAGING_ENDPOINT" ]; then
+            echo "::error::the staging environment's SPACES_ENDPOINT is '$CONFIGURED_ENDPOINT', not $STAGING_ENDPOINT, so nothing was uploaded"
+            exit 1
+          fi
+          BUCKET="$STAGING_BUCKET" S3_ENDPOINT="$STAGING_ENDPOINT" \
+            READ_BASE="https://$STAGING_BUCKET.${STAGING_ENDPOINT#https://}" \
             scripts/upload-examples.sh apps
 
       - name: The staging root is the one pinned here

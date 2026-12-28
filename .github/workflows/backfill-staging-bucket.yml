@@ -12,7 +12,9 @@ name: Backfill staging's bucket
 # backfill-staging-bucket.cjs reads both buckets anonymously, copies what staging lacks with
 # remoteEntry.js last, and then holds staging's listing to production's by key, size and ETag,
 # and each Content-Type to production's. A second run skips a version that verifies, completes
-# a partial one, and fails on a mismatch without overwriting anything.
+# a partial one, and fails on a mismatch without overwriting anything. It looks at staging's
+# listing again before each upload, so a key another run has just written stops it; even so,
+# don't copy a version while a release of that version is running.
 #
 # Run by hand, from main, and a dry run unless told otherwise:
 #
