@@ -124,9 +124,12 @@ jobs:
             console.log(`${names.join(", ")} at ${candidate}, from ${process.env.GITHUB_SHA}; the last release is ${released}`);
           '
 
-      # A version is written once to the bucket and never replaced, so a number whose bytes are
-      # there can't be built again: the registry would describe this build and the bucket would
-      # serve the earlier one. Asked anonymously; a failed run's own job is re-run instead.
+      # A version is written once to the bucket and never replaced, so a number that has any
+      # bytes there can't be built again: the registry would describe this build and the bucket
+      # could serve the earlier one's. Any object under the version counts, not only the
+      # remoteEntry.js an upload writes last, so an upload that was cut short spends the number
+      # too. Asked anonymously, of the public listing; a failed run's own job is re-run instead,
+      # which never comes back through this check.
       - name: The candidate's number hasn't been used
         env:
           NAMES: ${{ steps.plan.outputs.names }}
@@ -135,16 +138,26 @@ jobs:
           set -euo pipefail
           for name in $NAMES; do
             scope=${name#@}; scope=${scope%%/*}
-            url="$STAGING_BUCKET_URL/$scope/${name#*/}/$VERSION/remoteEntry.js"
-            status=$(curl -sS -I -o /dev/null -w '%{http_code}' --proto '=https' --max-time 20 --retry 3 "$url")
-            case "$status" in
-              404) echo "$name@$VERSION: not in appshell-staging yet" ;;
-              200)
-                echo "::error::appshell-staging already holds $name@$VERSION, and a version's bytes are written once: cut the next candidate"
+            prefix="$scope/${name#*/}/$VERSION/"
+            # One key is enough to know. The status follows the body, on a line of its own.
+            answer=$(curl -sS -w '\n%{http_code}' --proto '=https' --max-time 20 --retry 3 \
+              "$STAGING_BUCKET_URL/?list-type=2&max-keys=1&prefix=$prefix")
+            status=${answer##*$'\n'}
+            listing=${answer%$'\n'*}
+            if [ "$status" != 200 ]; then
+              echo "::error::listing appshell-staging under $prefix answered $status"
+              exit 1
+            fi
+            case "$listing" in
+              *"<Name>appshell-staging</Name>"*"<KeyCount>0</KeyCount>"*)
+                echo "$name@$VERSION: nothing of it is in appshell-staging yet"
+                ;;
+              *"<Name>appshell-staging</Name>"*"<KeyCount>"*)
+                echo "::error::appshell-staging already holds bytes of $name@$VERSION, and a version's bytes are written once: cut the next candidate"
                 exit 1
                 ;;
               *)
-                echo "::error::reading $url answered $status"
+                echo "::error::appshell-staging's listing under $prefix could not be read"
                 exit 1
                 ;;
             esac

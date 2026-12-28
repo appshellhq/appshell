@@ -285,14 +285,28 @@ test('a candidate is ahead of the last release, whose cli publishes it', () => {
   assert.equal(behind.outputs, '', 'and nothing is handed to the build');
 });
 
-// The third: a number whose bytes are in the bucket can't be built again.
-const numberFree = (statuses) => {
-  // curl answers with the next status in the list each time it is asked.
-  writeFileSync(join(root, 'statuses'), `${statuses.join('\n')}\n`);
+// The third: a number with any bytes in the bucket can't be built again.
+const LISTING = (count, bucket = 'appshell-staging') =>
+  `<?xml version="1.0"?><ListBucketResult><Name>${bucket}</Name><Prefix>p</Prefix><MaxKeys>1</MaxKeys>` +
+  `${
+    count ? '<Contents><Key>k</Key></Contents>' : ''
+  }<KeyCount>${count}</KeyCount></ListBucketResult>`;
+
+// curl answers as `-w '\n%{http_code}'` makes it: the body, then the status on its own line.
+// Each call takes the next answer in the list, one a line as `status body`.
+const numberFree = (answers) => {
+  writeFileSync(calls, '');
+  writeFileSync(
+    join(root, 'answers'),
+    `${answers.map(([status, body]) => `${status} ${body}`).join('\n')}\n`,
+  );
   fake(
     bin,
     'curl',
-    `n=$(grep -c '^curl ' "$CALLS"); sed -n "\${n}p" "${join(root, 'statuses')}" | tr -d '\\n'`,
+    `n=$(grep -c '^curl ' "$CALLS"); line=$(sed -n "\${n}p" "${join(
+      root,
+      'answers',
+    )}"); printf '%s\\n%s' "\${line#* }" "\${line%% *}"`,
   );
   const result = spawnSync(
     'bash',
@@ -319,30 +333,58 @@ const numberFree = (statuses) => {
   return { ...result, output: result.stdout + result.stderr, calls: readFileSync(calls, 'utf8') };
 };
 
-test("a candidate's number is free only when staging's bucket answers 404 for every example", () => {
-  const free = numberFree(['404', '404', '404']);
+test("a candidate's number is free only when staging's bucket lists nothing under any example", () => {
+  const free = numberFree([
+    ['200', LISTING(0)],
+    ['200', LISTING(0)],
+    ['200', LISTING(0)],
+  ]);
   assert.equal(free.status, 0, free.output);
   for (const name of ['sample-mfe-container', 'sample-mfe-ping', 'sample-mfe-pong']) {
     assert.match(
       free.calls,
       new RegExp(
-        `curl .*-I .*https://appshell-staging\\.nyc3\\.digitaloceanspaces\\.com/appshell/${name}/1\\.1\\.0-rc\\.1/remoteEntry\\.js`,
+        `https://appshell-staging\\.nyc3\\.digitaloceanspaces\\.com/\\?list-type=2&max-keys=1&prefix=appshell/${name}/1\\.1\\.0-rc\\.1/$`,
+        'm',
       ),
     );
   }
   assert.doesNotMatch(free.calls, /Authorization|-H |-X |-d /, 'asked anonymously, and only asked');
 });
 
-test("a candidate's number is taken when any example of it is in staging's bucket", () => {
-  writeFileSync(calls, '');
-  const taken = numberFree(['404', '200', '404']);
+// Copilot on #116: asking for remoteEntry.js alone took a version cut short, which has every
+// object but that one, for a number nobody had used.
+test("a candidate's number is taken by any object of any example, a finished upload or not", () => {
+  const taken = numberFree([
+    ['200', LISTING(0)],
+    ['200', LISTING(1)],
+    ['200', LISTING(0)],
+  ]);
   assert.notEqual(taken.status, 0);
   assert.match(
     taken.output,
-    /already holds @appshell\/sample-mfe-ping@1\.1\.0-rc\.1.*cut the next candidate/,
+    /already holds bytes of @appshell\/sample-mfe-ping@1\.1\.0-rc\.1.*cut the next candidate/,
   );
 });
 
 test('an answer that says neither is not a yes', () => {
-  assert.notEqual(numberFree(['404', '404', '503']).status, 0);
+  assert.notEqual(
+    numberFree([
+      ['200', LISTING(0)],
+      ['200', LISTING(0)],
+      ['503', LISTING(0)],
+    ]).status,
+    0,
+    'not a 200',
+  );
+  assert.notEqual(
+    numberFree([['200', '<Error><Code>SlowDown</Code></Error>']]).status,
+    0,
+    'not a listing',
+  );
+  assert.notEqual(
+    numberFree([['200', LISTING(0, 'appshell-prod')]]).status,
+    0,
+    "another bucket's listing",
+  );
 });
