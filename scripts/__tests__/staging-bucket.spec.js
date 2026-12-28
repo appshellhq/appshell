@@ -98,18 +98,22 @@ const runUploadStep = (env = {}) => {
     'echo "given BUCKET=$BUCKET READ_BASE=$READ_BASE S3_ENDPOINT=$S3_ENDPOINT VERSION=$VERSION" >> "$CALLS"',
   );
   const [, bucket] = code(workflow('publish-staging.yml')).match(/\n {2}STAGING_BUCKET: (\S+)\n/);
+  const [, endpoint] = code(workflow('publish-staging.yml')).match(
+    /\n {2}STAGING_ENDPOINT: (\S+)\n/,
+  );
   const result = spawnSync('bash', ['-c', script(uploadStep())], {
     cwd: root,
     env: {
       PATH: process.env.PATH,
       CALLS: calls,
       STAGING_BUCKET: bucket,
+      STAGING_ENDPOINT: endpoint,
       VERSION: '1.1.0',
       AWS_ACCESS_KEY_ID: 'an id',
       AWS_SECRET_ACCESS_KEY: 'a key',
       AWS_DEFAULT_REGION: 'nyc3',
       CONFIGURED_BUCKET: 'appshell-staging',
-      S3_ENDPOINT: 'https://nyc3.digitaloceanspaces.com',
+      CONFIGURED_ENDPOINT: 'https://nyc3.digitaloceanspaces.com',
       ...env,
     },
     encoding: 'utf8',
@@ -143,7 +147,10 @@ test("the upload step refuses when the environment's bucket is another, producti
 // A variable can't move the upload: the bucket written to is the constant, not the variable.
 test('the upload step never uses the configured bucket as the bucket', () => {
   const text = script(uploadStep());
-  assert.match(text, /BUCKET="\$STAGING_BUCKET" READ_BASE="https:\/\/\$STAGING_BUCKET\./);
+  assert.match(
+    text,
+    /BUCKET="\$STAGING_BUCKET" S3_ENDPOINT="\$STAGING_ENDPOINT" \\\n\s+READ_BASE="https:\/\/\$STAGING_BUCKET\.\$\{STAGING_ENDPOINT#https:\/\/\}"/,
+  );
   assert.doesNotMatch(text, /BUCKET="?\$CONFIGURED_BUCKET/);
   assert.match(
     code(workflow('publish-staging.yml')),
@@ -164,17 +171,33 @@ test('the upload step refuses to run without a key', () => {
   }
 });
 
-test('the upload step refuses an endpoint that is not https', () => {
+// Only the scheme was checked at first, so any https host would have been sent the bytes and a
+// signed request (Copilot on appshellhq/appshell#115). The endpoint is a constant, like the
+// bucket, and the variable must be it.
+test("the upload step refuses when the environment's endpoint is another, and never uses it", () => {
   for (const endpoint of [
     '',
     'http://nyc3.digitaloceanspaces.com',
-    'nyc3.digitaloceanspaces.com',
-    'https://',
+    'https://sfo3.digitaloceanspaces.com',
+    'https://nyc3.digitaloceanspaces.com.example.com',
+    'https://example.com',
   ]) {
-    const result = runUploadStep({ S3_ENDPOINT: endpoint });
+    const result = runUploadStep({ CONFIGURED_ENDPOINT: endpoint });
     assert.notEqual(result.status, 0, endpoint);
-    assert.doesNotMatch(result.calls, /upload-examples/);
+    assert.match(
+      result.output,
+      /::error::the staging environment's SPACES_ENDPOINT is '.*', not https:\/\/nyc3\.digitaloceanspaces\.com/,
+    );
+    assert.doesNotMatch(result.calls, /upload-/, 'and nothing is uploaded');
   }
+  const text = script(uploadStep());
+  assert.match(text, /S3_ENDPOINT="\$STAGING_ENDPOINT"/);
+  assert.doesNotMatch(text, /(S3_ENDPOINT|READ_BASE)="[^"]*\$CONFIGURED_ENDPOINT/);
+  assert.match(
+    code(workflow('publish-staging.yml')),
+    /\n {2}STAGING_ENDPOINT: https:\/\/nyc3\.digitaloceanspaces\.com\n/,
+    'a constant',
+  );
 });
 
 // ── upload-examples.sh, as that step runs it ───────────────────────────────────────────────────
@@ -285,7 +308,7 @@ test("publish-staging.yml gives staging's key to the upload step alone", () => {
   const upload = uploadStep();
   assert.match(upload, /AWS_ACCESS_KEY_ID: \$\{\{ secrets\.SPACES_ACCESS_KEY_ID \}\}/);
   assert.match(upload, /AWS_SECRET_ACCESS_KEY: \$\{\{ secrets\.SPACES_SECRET_ACCESS_KEY \}\}/);
-  assert.match(upload, /S3_ENDPOINT: \$\{\{ vars\.SPACES_ENDPOINT \}\}/);
+  assert.match(upload, /CONFIGURED_ENDPOINT: \$\{\{ vars\.SPACES_ENDPOINT \}\}/);
   assert.match(upload, /AWS_DEFAULT_REGION: \$\{\{ vars\.SPACES_REGION \}\}/);
   assert.match(upload, /CONFIGURED_BUCKET: \$\{\{ vars\.SPACES_BUCKET \}\}/);
 

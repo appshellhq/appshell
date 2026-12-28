@@ -61,15 +61,23 @@ identify() {
   id="$scope/$package@$version"
 }
 
-# The digest of one version in a registry, or nothing if the registry hasn't it. Any answer but
-# a 200 or a 404 stops everything: it says nothing about what the registry holds.
+# The digest of one version in a registry, or nothing if the registry hasn't it, which is a 404
+# and nothing else. Any other answer stops everything, and so does a 200 without a digest: it
+# says nothing about what the registry holds.
 digest_in() { # <registry> [curl options...]
-  local registry=$1 body="$scratch/record.json" status
+  local registry=$1 body="$scratch/record.json" status digest
   shift
   status=$(curl -sS --proto '=https' --max-time 30 "$@" -o "$body" -w '%{http_code}' \
     "$registry/v1/packages/$scope/$package?version=$version") || fail "$registry didn't answer for $id"
   case "$status" in
-    200) node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).digest || "")' "$body" ;;
+    200)
+      # A record that can't be read, or has no digest, says nothing either way. Taken as
+      # "hasn't it", it would let `unreleased` pass a version production does hold.
+      digest=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).digest || "")' "$body" 2>/dev/null) \
+        || fail "$registry answered 200 for $id with a record that can't be read"
+      [ -n "$digest" ] || fail "$registry answered 200 for $id with no digest"
+      echo "$digest"
+      ;;
     404) ;;
     *) fail "$registry answered $status for $id" ;;
   esac

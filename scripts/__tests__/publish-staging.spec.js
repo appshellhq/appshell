@@ -365,6 +365,27 @@ test('verify-candidate: a candidate staging does not hold fails', () => {
   );
 });
 
+// A 200 whose record has no digest is not "production hasn't it": taken as that, a candidate
+// production does hold would pass `unreleased` (Copilot on appshellhq/appshell-mfe#118).
+test('a record with no digest is an answer about nothing, whichever command asks', () => {
+  example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.1.0-rc.1');
+  for (const command of ['unreleased', 'preflight', 'verify-candidate', 'verify']) {
+    const result = run(command, { PRODUCTION_DIGEST: '' });
+    assert.notEqual(result.status, 0, command);
+    assert.match(
+      result.output,
+      /::error::https:\/\/registry\.appshell\.org answered 200 for appshell\/sample-mfe-ping@1\.1\.0-rc\.1 with no digest/,
+      command,
+    );
+  }
+  const staging = run('verify', { STAGING_DIGEST: '' });
+  assert.notEqual(staging.status, 0);
+  assert.match(
+    staging.output,
+    /registry\.staging\.appshell\.org answered 200 for appshell\/sample-mfe-ping@1\.1\.0-rc\.1 with no digest/,
+  );
+});
+
 test('an unknown command is refused', () => {
   example('sample-mfe-ping', '@appshell/sample-mfe-ping', '1.0.3');
   assert.notEqual(run('upload').status, 0);

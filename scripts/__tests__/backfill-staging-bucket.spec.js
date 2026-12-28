@@ -622,13 +622,67 @@ for (const [why, stored, message] of [
     });
     assert.equal(status, 1, output);
     assert.match(output, message);
-    assert.match(output, /copied, and not as production's\. Nothing was overwritten\./);
+    assert.match(output, /the copy stopped short of production's\. Nothing was overwritten\./);
     assert.ok(
       !w.staging.has(`${WORKSPACE}remoteEntry.js`),
       'so the registry never serves it, and no upload skips it as done',
     );
   });
 }
+
+// `aws s3 cp` replaces what is at a key, so the listing is read again before each upload: a key
+// that arrived since the run first looked, as a release's staging upload of the same version
+// would put it there, stops the copy instead of being overwritten.
+test('a key another run writes while this one is copying is not overwritten', async () => {
+  const w = world({ production: both() });
+  const theirs = object('a rebuild', 'text/javascript');
+  w.hooks.fetch = (method, url) => {
+    if (method === 'GET' && url.pathname.endsWith('/appshell/workspace/0.6.6/remoteEntry.js')) {
+      w.staging.set(`${WORKSPACE}144.a26f.js`, theirs);
+    }
+    return null;
+  };
+  const { status, output } = await w.run('copy', {
+    PINS: 'appshell/workspace@0.6.6',
+    ARGOCD_COMMIT: '',
+  });
+  assert.equal(status, 1, output);
+  assert.match(
+    output,
+    /144\.a26f\.js appeared in appshell-staging while this run was copying, so another run is writing appshell\/workspace@0\.6\.6\. It was not overwritten/,
+  );
+  assert.equal(
+    w.staging.get(`${WORKSPACE}144.a26f.js`),
+    theirs,
+    'what the other run wrote is still there',
+  );
+  assert.ok(!w.uploads.includes(`${WORKSPACE}144.a26f.js`));
+  assert.ok(
+    !w.uploads.includes(`${WORKSPACE}remoteEntry.js`),
+    'and this run never says the version is complete',
+  );
+});
+
+test("a remoteEntry.js another run writes first is left as that run's", async () => {
+  const w = world({ production: both() });
+  const theirs = object('entry, rebuilt', 'text/javascript');
+  let raced = false;
+  w.hooks.upload = (key, bytes, type) => {
+    if (!raced) {
+      raced = true;
+      w.staging.set(`${WORKSPACE}remoteEntry.js`, theirs);
+    }
+    return { bytes, type };
+  };
+  const { status, output } = await w.run('copy', {
+    PINS: 'appshell/workspace@0.6.6',
+    ARGOCD_COMMIT: '',
+  });
+  assert.equal(status, 1, output);
+  assert.match(output, /remoteEntry\.js appeared in appshell-staging while this run was copying/);
+  assert.equal(w.staging.get(`${WORKSPACE}remoteEntry.js`), theirs);
+  assert.ok(!w.uploads.includes(`${WORKSPACE}remoteEntry.js`));
+});
 
 test('an answer that says nothing about the bucket is asked for again', async () => {
   const w = world({ production: both() });

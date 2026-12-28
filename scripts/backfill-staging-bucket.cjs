@@ -43,7 +43,10 @@
  *   - Then staging's listing must equal production's, and each Content-Type production's.
  *
  * So a second run skips a version that already verifies, completes a partial one, and fails
- * on a mismatch. Both buckets are constants: nothing in the environment can make this read
+ * on a mismatch. "Never overwritten" is of what staging held when the run looked, and it looks
+ * again before each upload; a release uploading the same version at the same moment is the
+ * one thing that could still cross it, so don't copy a version while its release is running.
+ * Both buckets are constants: nothing in the environment can make this read
  * another bucket as production's, or write to one that isn't staging's.
  */
 'use strict';
@@ -440,8 +443,29 @@ const copyVersion = async (deps, report, scratch) => {
   const rest = uploads.filter((upload) => !upload.last);
   const entry = uploads.find((upload) => upload.last);
 
-  for (const upload of rest)
+  // Staging's listing is read again just before each write. `aws s3 cp` replaces whatever is
+  // at a key, so a key another run has written since this one looked (a release's staging
+  // upload of the same version) stops the copy here, where it would otherwise be overwritten.
+  // It narrows that window to one upload; it can't close it, and the workflow says not to
+  // copy a version while a release of it is running.
+  const write = async (upload) => {
+    const now = await listing(deps, STAGING, report.prefix);
+    const taken = upload.keys.filter((key) => now.has(key));
+    if (taken.length) {
+      return taken.map(
+        (key) =>
+          `${key} appeared in ${STAGING.bucket} while this run was copying, so another run is ` +
+          `writing ${report.id}. It was not overwritten: run this again once that run has finished`,
+      );
+    }
     await deps.upload({ ...upload, bucket: STAGING.bucket, prefix: report.prefix });
+    return [];
+  };
+
+  for (const upload of rest) {
+    const refused = await write(upload);
+    if (refused.length) return refused;
+  }
 
   // Everything but remoteEntry.js is there, as production's, before remoteEntry.js says so.
   // The listing first: a key it lacks has no Content-Type to ask about. What staging held
@@ -456,7 +480,10 @@ const copyVersion = async (deps, report, scratch) => {
     );
   if (problems.length) return problems;
 
-  if (entry) await deps.upload({ ...entry, bucket: STAGING.bucket, prefix: report.prefix });
+  if (entry) {
+    const refused = await write(entry);
+    if (refused.length) return refused;
+  }
   problems = await listed(deps, report);
   return problems.length || !entry ? problems : differences(deps, report, entry.keys);
 };
@@ -543,7 +570,7 @@ const main = async (command, env, deps) => {
       try {
         const after = await copyVersion(deps, report, scratch);
         if (after.length) {
-          log(`${report.id}: copied, and not as production's. Nothing was overwritten.`);
+          log(`${report.id}: the copy stopped short of production's. Nothing was overwritten.`);
           return fail(after);
         }
       } finally {
