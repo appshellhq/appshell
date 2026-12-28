@@ -210,6 +210,24 @@ test('the pasted list is read as versions, once each, whatever separates them', 
   });
 });
 
+// The registry's own grammar, which navaris/argocd-deployment-repo holds staging's pins to: a
+// name may hold an underscore or a dot, and a version build metadata. A narrower one here would
+// refuse a list that repository rendered (Copilot on navaris/argocd-deployment-repo#464).
+test('every pin the registry takes is read as one', () => {
+  const { versions } = parsePins(
+    'app_shell/console.next\tapp_shell/work.space_2@1.2.3-rc.1+build.7\n',
+  );
+  assert.deepEqual(
+    { ...versions[0] },
+    {
+      id: 'app_shell/work.space_2@1.2.3-rc.1+build.7',
+      scope: 'app_shell',
+      name: 'work.space_2',
+      version: '1.2.3-rc.1+build.7',
+    },
+  );
+});
+
 test('a version on its own is taken too, and is not a pasted list', () => {
   const { versions, pasted } = parsePins(' appshell/workspace@0.7.0 ');
   assert.deepEqual(
@@ -232,10 +250,12 @@ for (const [why, text] of [
   ['an option', '--recursive appshell/workspace@0.6.6'],
   ['a word that is neither', 'appshell/console workspace@0.6.6'],
   ['a range', 'appshell/workspace@^0.6.6'],
-  ['a version with build metadata', 'appshell/workspace@0.6.6+build.1'],
   ['two numbers', 'appshell/workspace@0.6'],
   ['a leading zero', 'appshell/workspace@0.06.6'],
   ['an upper-case name', 'appshell/Workspace@0.6.6'],
+  ['a name that starts with a dot', 'appshell/.workspace@0.6.6'],
+  ['an empty prerelease part', 'appshell/workspace@0.6.6-rc..1'],
+  ['a version that ends in a plus', 'appshell/workspace@0.6.6+'],
   ['a URL', 'https://example.com/appshell/workspace@0.6.6'],
   ['only applications', 'appshell/console appshell/starter'],
   ['a list too long to be one', `${'appshell/workspace@0.6.6 '.repeat(1400)}`],

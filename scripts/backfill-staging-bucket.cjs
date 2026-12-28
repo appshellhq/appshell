@@ -84,11 +84,18 @@ const ownPackages = (root) => {
 
 // ── What was asked for ────────────────────────────────────────────────────────────────────────
 
-const NAME = '[a-z0-9](?:[a-z0-9-]*[a-z0-9])?';
+// A pin as the registry takes one, and as navaris/argocd-deployment-repo's package-pins.py
+// reads one: scope/name, then semver.org's own pattern, build metadata included. Neither half
+// can be `..` or hold a `/`, so a pin can't name a prefix outside its own.
+const SCOPE = '[a-z0-9][a-z0-9_-]*';
+const NAME = '[a-z0-9][a-z0-9._-]*';
 const NUMBER = '(?:0|[1-9][0-9]*)';
-const VERSION = `${NUMBER}\\.${NUMBER}\\.${NUMBER}(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?`;
-const APPLICATION = new RegExp(`^${NAME}/${NAME}$`);
-const PIN = new RegExp(`^(${NAME})/(${NAME})@(${VERSION})$`);
+const IDENTIFIER = '(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)';
+const VERSION =
+  `${NUMBER}\\.${NUMBER}\\.${NUMBER}(?:-${IDENTIFIER}(?:\\.${IDENTIFIER})*)?` +
+  '(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?';
+const APPLICATION = new RegExp(`^${SCOPE}/${NAME}$`);
+const PIN = new RegExp(`^(${SCOPE})/(${NAME})@(${VERSION})$`);
 // X.Y.Z-rc.N, as publish-staging.sh's `candidates` has it. Production never holds one.
 const CANDIDATE = new RegExp(`^${NUMBER}\\.${NUMBER}\\.${NUMBER}-rc\\.[1-9][0-9]*$`);
 const COMMIT = /^[0-9a-f]{40}$/;
@@ -104,7 +111,7 @@ const parsePins = (text) => {
     throw new Refusal('no versions were given (PINS is empty)');
   if (text.length > MAX_INPUT)
     throw new Refusal(`the list is ${text.length} characters, more than ${MAX_INPUT}`);
-  if (!/^[A-Za-z0-9@/.\s-]*$/.test(text)) {
+  if (!/^[A-Za-z0-9@/._+\s-]*$/.test(text)) {
     throw new Refusal(
       'the list has a character that no application or version is written with: paste the output of ' +
         '`scripts/package-pins.py list . staging` as it is',
