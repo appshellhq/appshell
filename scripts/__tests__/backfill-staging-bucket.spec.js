@@ -164,6 +164,7 @@ const world = ({ production = {}, staging = {}, page = 3 } = {}) => {
   return {
     run,
     hooks,
+    fetch,
     requests,
     uploads,
     summaries,
@@ -752,6 +753,52 @@ test("a listing that answers for another bucket isn't believed", async () => {
   );
   assert.deepEqual(w.uploads, []);
 });
+
+// Copilot on appshellhq/appshell#116: a page with no IsTruncated was taken for the last one, so
+// a version could be copied, and then verified, against a list that stopped early.
+for (const [why, mangle] of [
+  [
+    'does not say whether another follows',
+    (xml) => xml.replace(/<IsTruncated>[a-z]*<\/IsTruncated>/, ''),
+  ],
+  [
+    'says neither true nor false',
+    (xml) => xml.replace(/<IsTruncated>[a-z]*<\/IsTruncated>/, '<IsTruncated>maybe</IsTruncated>'),
+  ],
+  [
+    'holds fewer keys than it claims',
+    (xml) => xml.replace('</ListBucketResult>', '<KeyCount>99</KeyCount></ListBucketResult>'),
+  ],
+  ['stops before its end', (xml) => xml.replace('</ListBucketResult>', '')],
+]) {
+  test(`a page of a listing that ${why} is not taken for a whole one`, async () => {
+    const w = world({ production: both(), page: 3 });
+    const real = w.hooks.fetch;
+    let pages = 0;
+    w.hooks.fetch = (method, url, bucket) => {
+      if (url.pathname !== '/' || bucket.name !== 'appshell-prod' || w.hooks.inside)
+        return real ? real(method, url, bucket) : null;
+      pages += 1;
+      if (pages !== 2) return null;
+      // The second page of production's listing, as the bucket would have answered, then mangled.
+      w.hooks.inside = true;
+      return w.fetch(url.href).then(async (response) => {
+        w.hooks.inside = false;
+        return new Response(mangle(await response.text()), { status: 200 });
+      });
+    };
+    const { status, output } = await w.run('copy', {
+      PINS: 'appshell/workspace@0.6.6',
+      ARGOCD_COMMIT: '',
+    });
+    assert.equal(status, 1, output);
+    assert.match(
+      output,
+      /listing appshell-prod\/appshell\/workspace\/0\.6\.6\/ answered with a page that isn't whole/,
+    );
+    assert.deepEqual(w.uploads, [], 'nothing is copied from a list that may be short');
+  });
+}
 
 test('copy refuses another endpoint, and to run without a key', async () => {
   for (const [overrides, message] of [

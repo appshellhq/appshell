@@ -237,7 +237,9 @@ const listing = async (deps, where, prefix) => {
     if (element(xml, 'Name') !== where.bucket || element(xml, 'Prefix') !== prefix) {
       throw new Error(`listing ${where.bucket}/${prefix} answered for something else`);
     }
+    let entries = 0;
     for (const [, contents] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+      entries += 1;
       const key = element(contents, 'Key');
       const etag = (element(contents, 'ETag') || '').replace(/^"|"$/g, '');
       const size = Number(element(contents, 'Size'));
@@ -247,7 +249,20 @@ const listing = async (deps, where, prefix) => {
       objects.set(key, { etag, size });
     }
 
-    if (element(xml, 'IsTruncated') !== 'true') return objects;
+    // A page is whole only if it says so: it ends as a listing ends, it holds the number of
+    // keys it claims, and it says outright whether another follows. A page that says neither
+    // true nor false is not taken for the last, or a version would be copied and then
+    // checked against the same short list.
+    const count = element(xml, 'KeyCount');
+    const more = element(xml, 'IsTruncated');
+    if (
+      !/<\/ListBucketResult>\s*$/.test(xml) ||
+      (count !== undefined && Number(count) !== entries) ||
+      (more !== 'true' && more !== 'false')
+    ) {
+      throw new Error(`listing ${where.bucket}/${prefix} answered with a page that isn't whole`);
+    }
+    if (more === 'false') return objects;
     token = element(xml, 'NextContinuationToken');
     if (!token)
       throw new Error(`listing ${where.bucket}/${prefix} is cut short and names no next page`);
